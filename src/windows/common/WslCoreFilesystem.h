@@ -31,6 +31,17 @@ wil::unique_hfile CreateFile(
     _In_ LPCWSTR fileName, _In_ DWORD desiredAccess, _In_ DWORD shareMode, _In_ DWORD creationDisposition, _In_ DWORD flagsAndAttributes, _In_ PSID userSid);
 
 /// <summary>
+/// Create a new file for copying a VHD, using the same owner and access policy as CreateVhd.
+/// </summary>
+wil::unique_hfile CreateVhdFile(_In_ LPCWSTR target, _In_ PSID userSid);
+
+/// <summary>
+/// Move a VHD using its existing access rules. Cross-volume copies freeze those rules against destination inheritance.
+/// The caller controls the default owner used for cross-volume copies through its impersonation token.
+/// </summary>
+void MoveVhd(_In_ LPCWSTR source, _In_ LPCWSTR target, _In_ DWORD flags);
+
+/// <summary>
 /// Create a VHD of the specified size, granting full access only to the specified user and BUILTIN\Administrators.
 /// Administrator access preserves compatibility with older WSL versions; inherited access is disabled.
 /// </summary>

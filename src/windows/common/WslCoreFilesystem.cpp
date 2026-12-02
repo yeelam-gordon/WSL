@@ -17,6 +17,38 @@ Abstract:
 #include "WslSecurity.h"
 #include "helpers.hpp"
 
+namespace {
+
+std::pair<SECURITY_DESCRIPTOR, wsl::windows::common::security::unique_acl> CreateVhdSecurityDescriptor(_In_ PSID userSid)
+{
+    auto sd = wsl::windows::common::security::CreateSecurityDescriptor(userSid);
+
+    // Administrator access preserves compatibility with older WSL versions that open VHDs as SYSTEM,
+    // whose token includes the Administrators group.
+    auto [administratorsSid, administratorsSidBuffer] =
+        wsl::windows::common::security::CreateSid(SECURITY_NT_AUTHORITY, SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS);
+
+    EXPLICIT_ACCESS access[2]{};
+    access[0].grfAccessMode = SET_ACCESS;
+    access[0].grfAccessPermissions = FILE_ALL_ACCESS;
+    access[0].grfInheritance = NO_INHERITANCE;
+    BuildTrusteeWithSid(&access[0].Trustee, userSid);
+
+    access[1].grfAccessMode = SET_ACCESS;
+    access[1].grfAccessPermissions = FILE_ALL_ACCESS;
+    access[1].grfInheritance = NO_INHERITANCE;
+    BuildTrusteeWithSid(&access[1].Trustee, administratorsSid);
+
+    wsl::windows::common::security::unique_acl acl;
+    THROW_IF_WIN32_ERROR(SetEntriesInAcl(ARRAYSIZE(access), access, nullptr, &acl));
+    THROW_IF_WIN32_BOOL_FALSE(SetSecurityDescriptorDacl(&sd, true, acl.get(), false));
+    THROW_IF_WIN32_BOOL_FALSE(SetSecurityDescriptorControl(&sd, SE_DACL_PROTECTED, SE_DACL_PROTECTED));
+
+    return {sd, std::move(acl)};
+}
+
+} // namespace
+
 wil::unique_hfile wsl::core::filesystem::CreateFile(
     _In_ LPCWSTR fileName, _In_ DWORD desiredAccess, _In_ DWORD shareMode, _In_ DWORD creationDisposition, _In_ DWORD flagsAndAttributes, _In_ PSID userSid)
 {
@@ -26,6 +58,139 @@ wil::unique_hfile wsl::core::filesystem::CreateFile(
     THROW_LAST_ERROR_IF(!file);
 
     return file;
+}
+
+wil::unique_hfile wsl::core::filesystem::CreateVhdFile(_In_ LPCWSTR target, _In_ PSID userSid)
+{
+    auto [sd, acl] = CreateVhdSecurityDescriptor(userSid);
+    SECURITY_ATTRIBUTES sa{sizeof(SECURITY_ATTRIBUTES), &sd, false};
+    wil::unique_hfile file{::CreateFileW(
+        target, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &sa, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr)};
+    THROW_LAST_ERROR_IF(!file);
+
+    return file;
+}
+
+void wsl::core::filesystem::MoveVhd(_In_ LPCWSTR source, _In_ LPCWSTR target, _In_ DWORD flags)
+{
+    THROW_HR_IF(E_INVALIDARG, WI_IsFlagSet(flags, MOVEFILE_COPY_ALLOWED));
+    if (MoveFileExW(source, target, flags))
+    {
+        return;
+    }
+
+    const auto error = GetLastError();
+    THROW_WIN32_IF(error, error != ERROR_NOT_SAME_DEVICE);
+
+    PACL sourceDacl{};
+    wil::unique_hlocal sourceDescriptor;
+    THROW_IF_WIN32_ERROR(GetNamedSecurityInfoW(
+        source, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &sourceDacl, nullptr, &sourceDescriptor));
+    // The copy engine must be able to reopen the staging file even when the source denies writes.
+    // Leave ownership to the token so rollback can select the original owner.
+    const auto tokenUser = wil::get_token_information<TOKEN_USER>(GetCurrentThreadEffectiveToken());
+    auto [descriptor, acl] = CreateVhdSecurityDescriptor(tokenUser->User.Sid);
+    THROW_IF_WIN32_BOOL_FALSE(SetSecurityDescriptorOwner(&descriptor, nullptr, false));
+    SECURITY_ATTRIBUTES attributes{sizeof(SECURITY_ATTRIBUTES), &descriptor, false};
+
+    GUID id{};
+    THROW_IF_FAILED(CoCreateGuid(&id));
+    const auto targetPath = std::filesystem::absolute(target);
+    const auto directoryName = L".wsl-move-" + wsl::shared::string::GuidToString<wchar_t>(id);
+    const auto temporaryPath = targetPath.parent_path() / directoryName / L"disk.vhdx";
+    // Create and lock the private staging directory atomically before the copy engine reopens its file.
+    wil::unique_hfile parent{::CreateFileW(
+        targetPath.parent_path().c_str(), FILE_ADD_SUBDIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr)};
+    THROW_LAST_ERROR_IF(!parent);
+    UNICODE_STRING name{};
+    RtlInitUnicodeString(&name, directoryName.c_str());
+    OBJECT_ATTRIBUTES objectAttributes{};
+    InitializeObjectAttributes(&objectAttributes, &name, OBJ_CASE_INSENSITIVE, parent.get(), &descriptor);
+    IO_STATUS_BLOCK status{};
+    wil::unique_hfile directory;
+    THROW_IF_NTSTATUS_FAILED(NtCreateFile(
+        &directory,
+        FILE_LIST_DIRECTORY | FILE_ADD_FILE | DELETE | SYNCHRONIZE,
+        &objectAttributes,
+        &status,
+        nullptr,
+        FILE_ATTRIBUTE_NORMAL,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        FILE_CREATE,
+        FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_DELETE_ON_CLOSE,
+        nullptr,
+        0));
+    wil::unique_hfile temporaryFile{::CreateFileW(
+        temporaryPath.c_str(),
+        GENERIC_WRITE | FILE_READ_ATTRIBUTES | WRITE_DAC,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        &attributes,
+        CREATE_NEW,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr)};
+    THROW_LAST_ERROR_IF(!temporaryFile);
+
+    wil::unique_hfile publishFile;
+    auto cleanup = wil::scope_exit_log(WI_DIAGNOSTICS_INFO, [&]() {
+        const auto file = publishFile ? publishFile.get() : temporaryFile.get();
+        FILE_BASIC_INFO information{};
+        if (LOG_IF_WIN32_BOOL_FALSE(GetFileInformationByHandleEx(file, FileBasicInfo, &information, sizeof(information))) &&
+            WI_IsFlagSet(information.FileAttributes, FILE_ATTRIBUTE_READONLY))
+        {
+            information.FileAttributes &= ~FILE_ATTRIBUTE_READONLY;
+            if (information.FileAttributes == 0)
+            {
+                information.FileAttributes = FILE_ATTRIBUTE_NORMAL;
+            }
+            LOG_IF_WIN32_BOOL_FALSE(SetFileInformationByHandle(file, FileBasicInfo, &information, sizeof(information)));
+        }
+
+        if (publishFile)
+        {
+            FILE_DISPOSITION_INFO disposition{TRUE};
+            LOG_IF_WIN32_BOOL_FALSE(SetFileInformationByHandle(publishFile.get(), FileDispositionInfo, &disposition, sizeof(disposition)));
+            publishFile.reset();
+            temporaryFile.reset();
+        }
+        else
+        {
+            temporaryFile.reset();
+            LOG_IF_WIN32_BOOL_FALSE(DeleteFileW(temporaryPath.c_str()));
+        }
+    });
+
+    COPYFILE2_EXTENDED_PARAMETERS parameters{};
+    parameters.dwSize = sizeof(parameters);
+    if (windows::common::helpers::GetWindowsVersion().BuildNumber >= windows::common::helpers::WindowsBuildNumbers::Nickel)
+    {
+        parameters.dwCopyFlags = COPY_FILE_ENABLE_SPARSE_COPY;
+    }
+
+    THROW_IF_FAILED(CopyFile2(source, temporaryPath.c_str(), &parameters));
+    if (WI_IsFlagSet(flags, MOVEFILE_WRITE_THROUGH))
+    {
+        THROW_IF_WIN32_BOOL_FALSE(FlushFileBuffers(temporaryFile.get()));
+    }
+
+    publishFile.reset(ReOpenFile(
+        temporaryFile.get(), READ_CONTROL | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | WRITE_DAC | DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE, 0));
+    THROW_LAST_ERROR_IF(!publishFile);
+    temporaryFile.reset();
+    // Restore the source rules before publishing the file, without inheriting destination-directory grants.
+    THROW_IF_WIN32_ERROR(SetSecurityInfo(
+        publishFile.get(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr, nullptr, sourceDacl, nullptr));
+    const auto nameLength = targetPath.native().size() * sizeof(wchar_t);
+    THROW_HR_IF(E_INVALIDARG, nameLength > MAXDWORD - sizeof(FILE_RENAME_INFO));
+    std::vector<BYTE> renameBuffer(sizeof(FILE_RENAME_INFO) + nameLength);
+    auto* rename = reinterpret_cast<FILE_RENAME_INFO*>(renameBuffer.data());
+    rename->ReplaceIfExists = WI_IsFlagSet(flags, MOVEFILE_REPLACE_EXISTING);
+    rename->FileNameLength = static_cast<DWORD>(nameLength);
+    memcpy(rename->FileName, targetPath.c_str(), nameLength);
+    THROW_IF_WIN32_BOOL_FALSE(
+        SetFileInformationByHandle(publishFile.get(), FileRenameInfo, rename, static_cast<DWORD>(renameBuffer.size())));
+    // Match cross-volume MoveFileEx: retain the completed copy if the source cannot be deleted.
+    LOG_IF_WIN32_BOOL_FALSE(DeleteFileW(source));
+    cleanup.release();
 }
 
 void wsl::core::filesystem::CreateVhd(_In_ LPCWSTR target, _In_ ULONGLONG maximumSize, _In_ PSID userSid, _In_ BOOL sparse, _In_ BOOL fixed)
@@ -64,31 +229,7 @@ void wsl::core::filesystem::CreateVhd(_In_ LPCWSTR target, _In_ ULONGLONG maximu
     //
     // N.B. This ensures that HcsGrantVmAccess is able to add the required ACL
     //      to the VHD because the operation is done while impersonating the user.
-    auto sd = windows::common::security::CreateSecurityDescriptor(userSid);
-
-    // Explicitly grant access to the user and BUILTIN\Administrators.
-    // Administrator access preserves compatibility with older WSL versions that open VHDs as SYSTEM,
-    // whose token includes the Administrators group.
-    auto [administratorsSid, administratorsSidBuffer] =
-        windows::common::security::CreateSid(SECURITY_NT_AUTHORITY, SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS);
-
-    EXPLICIT_ACCESS access[2]{};
-    access[0].grfAccessMode = SET_ACCESS;
-    access[0].grfAccessPermissions = FILE_ALL_ACCESS;
-    access[0].grfInheritance = NO_INHERITANCE;
-    BuildTrusteeWithSid(&access[0].Trustee, userSid);
-
-    access[1].grfAccessMode = SET_ACCESS;
-    access[1].grfAccessPermissions = FILE_ALL_ACCESS;
-    access[1].grfInheritance = NO_INHERITANCE;
-    BuildTrusteeWithSid(&access[1].Trustee, administratorsSid);
-
-    windows::common::security::unique_acl acl;
-    THROW_IF_WIN32_ERROR(SetEntriesInAcl(ARRAYSIZE(access), access, nullptr, &acl));
-    THROW_IF_WIN32_BOOL_FALSE(SetSecurityDescriptorDacl(&sd, true, acl.get(), false));
-
-    // Do not inherit permissions that could grant other users access to the VHD.
-    THROW_IF_WIN32_BOOL_FALSE(SetSecurityDescriptorControl(&sd, SE_DACL_PROTECTED, SE_DACL_PROTECTED));
+    auto [sd, acl] = CreateVhdSecurityDescriptor(userSid);
 
     wil::unique_hfile vhd{};
     auto result = HRESULT_FROM_WIN32(

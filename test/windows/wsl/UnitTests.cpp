@@ -3513,69 +3513,359 @@ EOF
                 wil::scope_exit_log(WI_DIAGNOSTICS_INFO, [&]() { LxsstuLaunchWsl(std::format(L"--unregister {}", copyName)); });
 
             WslShutdown();
+            const auto sourceDisk = exportPath / L"ext4.vhdx";
+            const auto destinationDisk = destination / sourceDisk.filename();
+            const auto tokenUser = wil::get_token_information<TOKEN_USER>();
+            auto [everyoneSid, everyoneSidBuffer] =
+                wsl::windows::common::security::CreateSid(SECURITY_WORLD_SID_AUTHORITY, SECURITY_WORLD_RID);
+            EXPLICIT_ACCESS access[3]{};
+            access[0].grfAccessMode = DENY_ACCESS;
+            access[0].grfAccessPermissions = FILE_EXECUTE;
+            BuildTrusteeWithSid(&access[0].Trustee, everyoneSid);
+            access[1].grfAccessMode = SET_ACCESS;
+            access[1].grfAccessPermissions = FILE_ALL_ACCESS;
+            BuildTrusteeWithSid(&access[1].Trustee, tokenUser->User.Sid);
+            access[2].grfAccessMode = GRANT_ACCESS;
+            access[2].grfAccessPermissions = FILE_READ_ATTRIBUTES;
+            BuildTrusteeWithSid(&access[2].Trustee, everyoneSid);
+            wsl::windows::common::security::unique_acl acl;
+            THROW_IF_WIN32_ERROR(SetEntriesInAcl(ARRAYSIZE(access), access, nullptr, &acl));
+            auto sourcePath = sourceDisk.wstring();
+            THROW_IF_WIN32_ERROR(SetNamedSecurityInfoW(
+                sourcePath.data(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr, nullptr, acl.get(), nullptr));
+
+            auto verifyPermissions = [&](const std::filesystem::path& path, PSID expectedOwner = nullptr) {
+                PSID owner{};
+                PACL actual{};
+                wil::unique_hlocal descriptor;
+                THROW_IF_WIN32_ERROR(GetNamedSecurityInfoW(
+                    path.c_str(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner, nullptr, &actual, nullptr, &descriptor));
+                VERIFY_IS_TRUE(EqualSid(owner, expectedOwner != nullptr ? expectedOwner : tokenUser->User.Sid));
+                VERIFY_ARE_EQUAL(acl.get()->AclSize, actual->AclSize);
+                VERIFY_ARE_EQUAL(0, memcmp(acl.get(), actual, acl.get()->AclSize));
+                SECURITY_DESCRIPTOR_CONTROL control{};
+                DWORD revision{};
+                THROW_IF_WIN32_BOOL_FALSE(GetSecurityDescriptorControl(descriptor.get(), &control, &revision));
+                VERIFY_IS_TRUE(WI_IsFlagSet(control, SE_DACL_PROTECTED));
+            };
+
+            // Same-volume moves must also retain customized grants and denies.
+            const auto renamedDisk = exportPath / L"renamed.vhdx";
+            wsl::core::filesystem::MoveVhd(sourceDisk.c_str(), renamedDisk.c_str(), MOVEFILE_WRITE_THROUGH);
+            verifyPermissions(renamedDisk);
+            wsl::core::filesystem::MoveVhd(renamedDisk.c_str(), sourceDisk.c_str(), MOVEFILE_WRITE_THROUGH);
+
+            {
+                wil::unique_hfile file{CreateFileW(
+                    sourceDisk.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
+                THROW_LAST_ERROR_IF(!file);
+                DWORD returned{};
+                VERIFY_WIN32_BOOL_SUCCEEDED(DeviceIoControl(file.get(), FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &returned, nullptr));
+            }
+            const auto sourceStream = sourceDisk.wstring() + L":move-test";
+            {
+                std::ofstream stream{std::filesystem::path{sourceStream}, std::ios::binary};
+                stream << "move-metadata";
+                VERIFY_IS_TRUE(stream.good());
+            }
+
+            // A destination collision must leave the registered source and unrelated destination file intact.
+            VERIFY_IS_TRUE(std::filesystem::create_directory(destination));
+            {
+                std::ofstream collision{destinationDisk, std::ios::binary};
+                collision << "existing";
+                VERIFY_IS_TRUE(collision.good());
+            }
+            VERIFY_ARE_NOT_EQUAL(0L, LxsstuLaunchWsl(std::format(L"--manage {} --move \"{}\"", copyName, destination.wstring())));
+            VERIFY_IS_TRUE(std::filesystem::exists(sourceDisk));
+            verifyPermissions(sourceDisk);
+            {
+                std::ifstream collision{destinationDisk, std::ios::binary};
+                std::string contents;
+                collision >> contents;
+                VERIFY_ARE_EQUAL(std::string{"existing"}, contents);
+            }
+            VERIFY_ARE_EQUAL(
+                size_t{1},
+                static_cast<size_t>(std::distance(std::filesystem::directory_iterator{destination}, std::filesystem::directory_iterator{})));
+            {
+                const auto readonlySource = exportPath / L"readonly-collision.vhdx";
+                const auto readonlyTarget = destination / readonlySource.filename();
+                {
+                    auto file = wsl::core::filesystem::CreateVhdFile(readonlySource.c_str(), tokenUser->User.Sid);
+                    DWORD written{};
+                    VERIFY_WIN32_BOOL_SUCCEEDED(WriteFile(file.get(), "data", 4, &written, nullptr));
+                    std::ofstream collision{readonlyTarget, std::ios::binary};
+                    collision << "existing";
+                    VERIFY_IS_TRUE(collision.good());
+                }
+
+                auto readonlyPath = readonlySource.wstring();
+                auto restore = wil::scope_exit_log(WI_DIAGNOSTICS_INFO, [&]() {
+                    LOG_IF_WIN32_ERROR(SetNamedSecurityInfoW(
+                        readonlyPath.data(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr, nullptr, acl.get(), nullptr));
+                    LOG_IF_WIN32_BOOL_FALSE(SetFileAttributesW(readonlySource.c_str(), FILE_ATTRIBUTE_NORMAL));
+                    LOG_IF_WIN32_BOOL_FALSE(DeleteFileW(readonlySource.c_str()));
+                    LOG_IF_WIN32_BOOL_FALSE(DeleteFileW(readonlyTarget.c_str()));
+                });
+                wil::unique_hfile attributesFile{CreateFileW(
+                    readonlySource.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
+                THROW_LAST_ERROR_IF(!attributesFile);
+                EXPLICIT_ACCESS denyAttributes{};
+                denyAttributes.grfAccessMode = DENY_ACCESS;
+                denyAttributes.grfAccessPermissions = FILE_WRITE_ATTRIBUTES;
+                BuildTrusteeWithSid(&denyAttributes.Trustee, everyoneSid);
+                wsl::windows::common::security::unique_acl readonlyAcl;
+                THROW_IF_WIN32_ERROR(SetEntriesInAcl(1, &denyAttributes, acl.get(), &readonlyAcl));
+                THROW_IF_WIN32_ERROR(SetNamedSecurityInfoW(
+                    readonlyPath.data(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                    nullptr,
+                    nullptr,
+                    readonlyAcl.get(),
+                    nullptr));
+                FILE_BASIC_INFO readonlyInformation{};
+                readonlyInformation.FileAttributes = FILE_ATTRIBUTE_READONLY;
+                VERIFY_WIN32_BOOL_SUCCEEDED(
+                    SetFileInformationByHandle(attributesFile.get(), FileBasicInfo, &readonlyInformation, sizeof(readonlyInformation)));
+
+                const auto result = wil::ResultFromException([&]() {
+                    wsl::core::filesystem::MoveVhd(readonlySource.c_str(), readonlyTarget.c_str(), MOVEFILE_WRITE_THROUGH);
+                });
+                VERIFY_IS_TRUE(result == HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS) || result == HRESULT_FROM_WIN32(ERROR_FILE_EXISTS));
+                VERIFY_ARE_EQUAL(static_cast<DWORD>(FILE_ATTRIBUTE_READONLY), GetFileAttributesW(readonlySource.c_str()));
+                VERIFY_ARE_EQUAL(
+                    size_t{2},
+                    static_cast<size_t>(std::distance(std::filesystem::directory_iterator{destination}, std::filesystem::directory_iterator{})));
+                std::ifstream collision{readonlyTarget, std::ios::binary};
+                std::string contents;
+                collision >> contents;
+                VERIFY_ARE_EQUAL(std::string{"existing"}, contents);
+            }
+            VERIFY_IS_TRUE(std::filesystem::remove(destinationDisk));
+
             wsl::windows::common::SubProcess process(
                 nullptr,
                 LxssGenerateWslCommandLine(std::format(L"--manage {} --move \"\\{}\"", copyName, destinationName).c_str()).c_str());
             process.SetWorkingDirectory(clientDriveRoot.c_str());
             VERIFY_ARE_EQUAL(process.Run(), 0L);
 
-            VERIFY_IS_TRUE(std::filesystem::exists(destination / L"ext4.vhdx"));
+            VERIFY_IS_TRUE(std::filesystem::exists(destinationDisk));
+            VERIFY_IS_FALSE(std::filesystem::exists(sourceDisk));
+            verifyPermissions(destinationDisk);
+            if (wsl::windows::common::helpers::GetWindowsVersion().BuildNumber >= wsl::windows::common::helpers::WindowsBuildNumbers::Nickel)
+            {
+                VERIFY_IS_TRUE(WI_IsFlagSet(GetFileAttributesW(destinationDisk.c_str()), FILE_ATTRIBUTE_SPARSE_FILE));
+            }
+            {
+                std::ifstream stream{std::filesystem::path{destinationDisk.wstring() + L":move-test"}, std::ios::binary};
+                std::string contents;
+                stream >> contents;
+                VERIFY_ARE_EQUAL(std::string{"move-metadata"}, contents);
+            }
+
+            // Exercise the same cross-volume path used by registry-update rollback.
+            const auto processToken = wil::open_current_access_token(TOKEN_QUERY | TOKEN_DUPLICATE);
+            wil::unique_handle rollbackToken;
+            THROW_IF_WIN32_BOOL_FALSE(DuplicateTokenEx(
+                processToken.get(), TOKEN_ALL_ACCESS, nullptr, SecurityImpersonation, TokenImpersonation, &rollbackToken));
+            const auto moveToken = GetNonElevatedToken(TokenImpersonation);
+            auto impersonate = wil::impersonate_token(moveToken.get());
+            {
+                const auto attributes = GetFileAttributesW(destinationDisk.c_str());
+                VERIFY_ARE_NOT_EQUAL(INVALID_FILE_ATTRIBUTES, attributes);
+                auto restore = wil::scope_exit_log(WI_DIAGNOSTICS_INFO, [&]() {
+                    LOG_IF_WIN32_BOOL_FALSE(SetFileAttributesW(destinationDisk.c_str(), attributes));
+                });
+                VERIFY_WIN32_BOOL_SUCCEEDED(SetFileAttributesW(destinationDisk.c_str(), attributes | FILE_ATTRIBUTE_READONLY));
+                const auto result = wil::ResultFromException([&]() {
+                    wsl::core::filesystem::MoveVhd(destinationDisk.c_str(), sourceDisk.c_str(), MOVEFILE_WRITE_THROUGH);
+                });
+                VERIFY_SUCCEEDED(result);
+                VERIFY_IS_TRUE(std::filesystem::exists(destinationDisk));
+                VERIFY_IS_TRUE(std::filesystem::exists(sourceDisk));
+                VERIFY_ARE_EQUAL(attributes | FILE_ATTRIBUTE_READONLY, GetFileAttributesW(destinationDisk.c_str()));
+                verifyPermissions(destinationDisk);
+                verifyPermissions(sourceDisk);
+                VERIFY_WIN32_BOOL_SUCCEEDED(SetFileAttributesW(sourceDisk.c_str(), attributes));
+                VERIFY_IS_TRUE(std::filesystem::remove(sourceDisk));
+                for (const auto& entry : std::filesystem::directory_iterator{exportPath})
+                {
+                    VERIFY_IS_FALSE(entry.path().filename().wstring().starts_with(L".wsl-move-"));
+                }
+            }
+
+            // Denying writes to the original disk must not prevent a read-and-delete move.
+            access[0].grfAccessPermissions = FILE_WRITE_DATA;
+            wsl::windows::common::security::unique_acl readOnlyDataAcl;
+            THROW_IF_WIN32_ERROR(SetEntriesInAcl(2, access, nullptr, &readOnlyDataAcl));
+            acl = std::move(readOnlyDataAcl);
+            auto destinationPath = destinationDisk.wstring();
+            THROW_IF_WIN32_ERROR(SetNamedSecurityInfoW(
+                destinationPath.data(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr, nullptr, acl.get(), nullptr));
+            wsl::core::filesystem::MoveVhd(destinationDisk.c_str(), sourceDisk.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+            verifyPermissions(sourceDisk);
+
+            // Rollback selects the original owner through the token, without changing caller data access.
+            auto [administratorsSid, administratorsSidBuffer] =
+                wsl::windows::common::security::CreateSid(SECURITY_NT_AUTHORITY, SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS);
+            TOKEN_OWNER originalOwner{administratorsSid};
+            THROW_IF_WIN32_BOOL_FALSE(SetTokenInformation(rollbackToken.get(), TokenOwner, &originalOwner, sizeof(originalOwner)));
+            auto rollbackImpersonate = wil::impersonate_token(rollbackToken.get());
+            wsl::core::filesystem::MoveVhd(sourceDisk.c_str(), destinationDisk.c_str(), MOVEFILE_WRITE_THROUGH);
+            verifyPermissions(destinationDisk, administratorsSid);
         }
+    }
+
+    static void VerifyVhdPermissions(const std::filesystem::path& path)
+    {
+        const auto tokenUser = wil::get_token_information<TOKEN_USER>();
+        auto [administratorsSid, administratorsSidBuffer] =
+            wsl::windows::common::security::CreateSid(SECURITY_NT_AUTHORITY, SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS);
+
+        PSID owner{};
+        PACL dacl{};
+        wil::unique_hlocal descriptor;
+        THROW_IF_WIN32_ERROR(GetNamedSecurityInfoW(
+            path.c_str(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner, nullptr, &dacl, nullptr, &descriptor));
+
+        VERIFY_IS_TRUE(EqualSid(owner, tokenUser->User.Sid));
+        VERIFY_IS_NOT_NULL(dacl);
+        VERIFY_ARE_EQUAL(2, dacl->AceCount);
+
+        SECURITY_DESCRIPTOR_CONTROL control{};
+        DWORD revision{};
+        THROW_IF_WIN32_BOOL_FALSE(GetSecurityDescriptorControl(descriptor.get(), &control, &revision));
+        VERIFY_IS_TRUE(WI_IsFlagSet(control, SE_DACL_PROTECTED));
+
+        bool foundUser = false;
+        bool foundAdministrators = false;
+        for (DWORD index = 0; index < dacl->AceCount; ++index)
+        {
+            void* ace{};
+            THROW_IF_WIN32_BOOL_FALSE(GetAce(dacl, index, &ace));
+            auto* allowed = static_cast<ACCESS_ALLOWED_ACE*>(ace);
+            VERIFY_ARE_EQUAL(ACCESS_ALLOWED_ACE_TYPE, allowed->Header.AceType);
+            VERIFY_ARE_EQUAL(0, allowed->Header.AceFlags);
+            VERIFY_ARE_EQUAL(FILE_ALL_ACCESS, allowed->Mask);
+            if (EqualSid(&allowed->SidStart, tokenUser->User.Sid))
+            {
+                foundUser = true;
+            }
+            else
+            {
+                VERIFY_IS_TRUE(EqualSid(&allowed->SidStart, administratorsSid));
+                foundAdministrators = true;
+            }
+        }
+
+        VERIFY_IS_TRUE(foundUser);
+        VERIFY_IS_TRUE(foundAdministrators);
     }
 
     TEST_METHOD(CreateVhdPermissions)
     {
         const auto path = std::filesystem::path(L"wsl-test-vhd-permissions.vhdx");
-
         const auto tokenUser = wil::get_token_information<TOKEN_USER>();
-        auto [administratorsSid, administratorsSidBuffer] =
-            wsl::windows::common::security::CreateSid(SECURITY_NT_AUTHORITY, SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS);
 
         for (const auto fixed : {false, true})
         {
             auto cleanup = wil::scope_exit_log(WI_DIAGNOSTICS_INFO, [&]() { std::filesystem::remove(path); });
             wsl::core::filesystem::CreateVhd(path.c_str(), 16 * _1MB, tokenUser->User.Sid, false, fixed);
-
-            PSID owner{};
-            PACL dacl{};
-            wil::unique_hlocal descriptor;
-            THROW_IF_WIN32_ERROR(GetNamedSecurityInfoW(
-                path.c_str(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner, nullptr, &dacl, nullptr, &descriptor));
-
-            VERIFY_IS_TRUE(EqualSid(owner, tokenUser->User.Sid));
-            VERIFY_IS_NOT_NULL(dacl);
-            VERIFY_ARE_EQUAL(2, dacl->AceCount);
-
-            SECURITY_DESCRIPTOR_CONTROL control{};
-            DWORD revision{};
-            THROW_IF_WIN32_BOOL_FALSE(GetSecurityDescriptorControl(descriptor.get(), &control, &revision));
-            VERIFY_IS_TRUE(WI_IsFlagSet(control, SE_DACL_PROTECTED));
-
-            bool foundUser = false;
-            bool foundAdministrators = false;
-            for (DWORD index = 0; index < dacl->AceCount; ++index)
-            {
-                void* ace{};
-                THROW_IF_WIN32_BOOL_FALSE(GetAce(dacl, index, &ace));
-                auto* allowed = static_cast<ACCESS_ALLOWED_ACE*>(ace);
-                VERIFY_ARE_EQUAL(ACCESS_ALLOWED_ACE_TYPE, allowed->Header.AceType);
-                VERIFY_ARE_EQUAL(0, allowed->Header.AceFlags);
-                VERIFY_ARE_EQUAL(FILE_ALL_ACCESS, allowed->Mask);
-                if (EqualSid(&allowed->SidStart, tokenUser->User.Sid))
-                {
-                    foundUser = true;
-                }
-                else
-                {
-                    VERIFY_IS_TRUE(EqualSid(&allowed->SidStart, administratorsSid));
-                    foundAdministrators = true;
-                }
-            }
-
-            VERIFY_IS_TRUE(foundUser);
-            VERIFY_IS_TRUE(foundAdministrators);
+            VerifyVhdPermissions(path);
             VERIFY_IS_TRUE(std::filesystem::remove(path));
         }
+    }
+
+    WSL2_TEST_METHOD(ImportVhdPermissions)
+    {
+        constexpr auto name = L"import-permissions-test-distro";
+        const std::filesystem::path directory = L"import-permissions-test";
+        const auto source = directory / L"source.vhdx";
+        const auto destination = directory / L"destination";
+        const auto tokenUser = wil::get_token_information<TOKEN_USER>();
+
+        auto [everyoneSid, everyoneSidBuffer] = wsl::windows::common::security::CreateSid(SECURITY_WORLD_SID_AUTHORITY, SECURITY_WORLD_RID);
+        EXPLICIT_ACCESS access{};
+        access.grfAccessMode = SET_ACCESS;
+        access.grfAccessPermissions = FILE_ALL_ACCESS;
+        access.grfInheritance = SUB_CONTAINERS_AND_OBJECTS_INHERIT;
+        BuildTrusteeWithSid(&access.Trustee, everyoneSid);
+        wsl::windows::common::security::unique_acl acl;
+        THROW_IF_WIN32_ERROR(SetEntriesInAcl(1, &access, nullptr, &acl));
+        auto descriptor = wsl::windows::common::security::CreateSecurityDescriptor(tokenUser->User.Sid);
+        THROW_IF_WIN32_BOOL_FALSE(SetSecurityDescriptorDacl(&descriptor, true, acl.get(), false));
+        THROW_IF_WIN32_BOOL_FALSE(SetSecurityDescriptorControl(&descriptor, SE_DACL_PROTECTED, SE_DACL_PROTECTED));
+        SECURITY_ATTRIBUTES attributes{sizeof(SECURITY_ATTRIBUTES), &descriptor, false};
+        VERIFY_WIN32_BOOL_SUCCEEDED(CreateDirectoryW(directory.c_str(), &attributes));
+        auto cleanup = wil::scope_exit_log(WI_DIAGNOSTICS_INFO, [&]() {
+            LxsstuLaunchWsl(std::format(L"--unregister {}", name));
+            std::filesystem::remove_all(directory);
+        });
+
+        // Check the copied-file policy before any contents are written.
+        {
+            auto file = wsl::core::filesystem::CreateVhdFile(source.c_str(), tokenUser->User.Sid);
+            VerifyVhdPermissions(source);
+        }
+        VERIFY_IS_TRUE(std::filesystem::remove(source));
+
+        wsl::core::filesystem::CreateVhd(source.c_str(), 16 * _1MB, tokenUser->User.Sid, false, false);
+        const auto createResult =
+            wil::ResultFromException([&]() { wsl::core::filesystem::CreateVhdFile(source.c_str(), tokenUser->User.Sid); });
+        VERIFY_ARE_EQUAL(HRESULT_FROM_WIN32(ERROR_FILE_EXISTS), createResult);
+        auto sourcePath = source.wstring();
+        THROW_IF_WIN32_ERROR(SetNamedSecurityInfoW(
+            sourcePath.data(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr, nullptr, acl.get(), nullptr));
+
+        wil::unique_hfile sourceFile{
+            CreateFileW(source.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
+        VERIFY_IS_TRUE(static_cast<bool>(sourceFile));
+        BY_HANDLE_FILE_INFORMATION before{};
+        VERIFY_WIN32_BOOL_SUCCEEDED(GetFileInformationByHandle(sourceFile.get(), &before));
+        wil::unique_hlocal originalDescriptor;
+        PSID originalOwner{};
+        PACL originalDacl{};
+        THROW_IF_WIN32_ERROR(GetSecurityInfo(
+            sourceFile.get(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &originalOwner, nullptr, &originalDacl, nullptr, &originalDescriptor));
+
+        const auto restrictedToken = GetNonElevatedToken(TokenImpersonation);
+        wil::unique_handle nonElevatedToken;
+        THROW_IF_WIN32_BOOL_FALSE(
+            DuplicateTokenEx(restrictedToken.get(), TOKEN_ALL_ACCESS, nullptr, SecurityImpersonation, TokenPrimary, &nonElevatedToken));
+        const auto elevation = wil::get_token_information<TOKEN_ELEVATION>(nonElevatedToken.get());
+        VERIFY_ARE_EQUAL(0UL, elevation.TokenIsElevated);
+        VERIFY_ARE_EQUAL(
+            LxsstuLaunchWsl(
+                std::format(L"--import {} \"{}\" \"{}\" --vhd", name, destination.wstring(), source.wstring()),
+                nullptr,
+                nullptr,
+                nullptr,
+                nonElevatedToken.get()),
+            0L);
+        VerifyVhdPermissions(destination / source.filename());
+
+        BY_HANDLE_FILE_INFORMATION after{};
+        VERIFY_WIN32_BOOL_SUCCEEDED(GetFileInformationByHandle(sourceFile.get(), &after));
+        VERIFY_ARE_EQUAL(before.nFileIndexHigh, after.nFileIndexHigh);
+        VERIFY_ARE_EQUAL(before.nFileIndexLow, after.nFileIndexLow);
+        VERIFY_ARE_EQUAL(before.nFileSizeHigh, after.nFileSizeHigh);
+        VERIFY_ARE_EQUAL(before.nFileSizeLow, after.nFileSizeLow);
+        VERIFY_ARE_EQUAL(0L, CompareFileTime(&before.ftLastWriteTime, &after.ftLastWriteTime));
+
+        wil::unique_hlocal currentDescriptor;
+        PSID currentOwner{};
+        PACL currentDacl{};
+        THROW_IF_WIN32_ERROR(GetSecurityInfo(
+            sourceFile.get(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &currentOwner, nullptr, &currentDacl, nullptr, &currentDescriptor));
+        VERIFY_IS_TRUE(EqualSid(originalOwner, currentOwner));
+        VERIFY_ARE_EQUAL(originalDacl->AclSize, currentDacl->AclSize);
+        VERIFY_ARE_EQUAL(0, memcmp(originalDacl, currentDacl, originalDacl->AclSize));
+        SECURITY_DESCRIPTOR_CONTROL control{};
+        DWORD revision{};
+        THROW_IF_WIN32_BOOL_FALSE(GetSecurityDescriptorControl(currentDescriptor.get(), &control, &revision));
+        VERIFY_IS_TRUE(WI_IsFlagSet(control, SE_DACL_PROTECTED));
     }
 
     WSL2_TEST_METHOD(SetSparseWithProtectedVhd)
