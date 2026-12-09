@@ -36,10 +36,12 @@ wil::unique_hfile CreateFile(
 wil::unique_hfile CreateVhdFile(_In_ LPCWSTR target, _In_ PSID userSid);
 
 /// <summary>
-/// Move a VHD using its existing access rules. Cross-volume copies freeze those rules against destination inheritance.
-/// The caller controls the default owner used for cross-volume copies through its impersonation token.
+/// Copy a VHD from a synchronous handle with read and READ_CONTROL access. The new file preserves
+/// the source access rules without destination inheritance and remains exclusively open.
 /// </summary>
-void MoveVhd(_In_ LPCWSTR source, _In_ LPCWSTR target, _In_ DWORD flags);
+wil::unique_hfile CopyVhdWithSourceDacl(_In_ HANDLE source, _In_ LPCWSTR target, _In_ PSID userSid);
+
+void DeleteVhdCopy(_In_ HANDLE file);
 
 /// <summary>
 /// Create a VHD of the specified size, granting full access only to the specified user and BUILTIN\Administrators.

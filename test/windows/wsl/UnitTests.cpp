@@ -3551,9 +3551,9 @@ EOF
 
             // Same-volume moves must also retain customized grants and denies.
             const auto renamedDisk = exportPath / L"renamed.vhdx";
-            wsl::core::filesystem::MoveVhd(sourceDisk.c_str(), renamedDisk.c_str(), MOVEFILE_WRITE_THROUGH);
+            VERIFY_WIN32_BOOL_SUCCEEDED(MoveFileExW(sourceDisk.c_str(), renamedDisk.c_str(), MOVEFILE_WRITE_THROUGH));
             verifyPermissions(renamedDisk);
-            wsl::core::filesystem::MoveVhd(renamedDisk.c_str(), sourceDisk.c_str(), MOVEFILE_WRITE_THROUGH);
+            VERIFY_WIN32_BOOL_SUCCEEDED(MoveFileExW(renamedDisk.c_str(), sourceDisk.c_str(), MOVEFILE_WRITE_THROUGH));
 
             {
                 wil::unique_hfile file{CreateFileW(
@@ -3588,62 +3588,48 @@ EOF
             VERIFY_ARE_EQUAL(
                 size_t{1},
                 static_cast<size_t>(std::distance(std::filesystem::directory_iterator{destination}, std::filesystem::directory_iterator{})));
-            {
-                const auto readonlySource = exportPath / L"readonly-collision.vhdx";
-                const auto readonlyTarget = destination / readonlySource.filename();
-                {
-                    auto file = wsl::core::filesystem::CreateVhdFile(readonlySource.c_str(), tokenUser->User.Sid);
-                    DWORD written{};
-                    VERIFY_WIN32_BOOL_SUCCEEDED(WriteFile(file.get(), "data", 4, &written, nullptr));
-                    std::ofstream collision{readonlyTarget, std::ios::binary};
-                    collision << "existing";
-                    VERIFY_IS_TRUE(collision.good());
-                }
-
-                auto readonlyPath = readonlySource.wstring();
-                auto restore = wil::scope_exit_log(WI_DIAGNOSTICS_INFO, [&]() {
-                    LOG_IF_WIN32_ERROR(SetNamedSecurityInfoW(
-                        readonlyPath.data(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr, nullptr, acl.get(), nullptr));
-                    LOG_IF_WIN32_BOOL_FALSE(SetFileAttributesW(readonlySource.c_str(), FILE_ATTRIBUTE_NORMAL));
-                    LOG_IF_WIN32_BOOL_FALSE(DeleteFileW(readonlySource.c_str()));
-                    LOG_IF_WIN32_BOOL_FALSE(DeleteFileW(readonlyTarget.c_str()));
-                });
-                wil::unique_hfile attributesFile{CreateFileW(
-                    readonlySource.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
-                THROW_LAST_ERROR_IF(!attributesFile);
-                EXPLICIT_ACCESS denyAttributes{};
-                denyAttributes.grfAccessMode = DENY_ACCESS;
-                denyAttributes.grfAccessPermissions = FILE_WRITE_ATTRIBUTES;
-                BuildTrusteeWithSid(&denyAttributes.Trustee, everyoneSid);
-                wsl::windows::common::security::unique_acl readonlyAcl;
-                THROW_IF_WIN32_ERROR(SetEntriesInAcl(1, &denyAttributes, acl.get(), &readonlyAcl));
-                THROW_IF_WIN32_ERROR(SetNamedSecurityInfoW(
-                    readonlyPath.data(),
-                    SE_FILE_OBJECT,
-                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                    nullptr,
-                    nullptr,
-                    readonlyAcl.get(),
-                    nullptr));
-                FILE_BASIC_INFO readonlyInformation{};
-                readonlyInformation.FileAttributes = FILE_ATTRIBUTE_READONLY;
-                VERIFY_WIN32_BOOL_SUCCEEDED(
-                    SetFileInformationByHandle(attributesFile.get(), FileBasicInfo, &readonlyInformation, sizeof(readonlyInformation)));
-
-                const auto result = wil::ResultFromException([&]() {
-                    wsl::core::filesystem::MoveVhd(readonlySource.c_str(), readonlyTarget.c_str(), MOVEFILE_WRITE_THROUGH);
-                });
-                VERIFY_IS_TRUE(result == HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS) || result == HRESULT_FROM_WIN32(ERROR_FILE_EXISTS));
-                VERIFY_ARE_EQUAL(static_cast<DWORD>(FILE_ATTRIBUTE_READONLY), GetFileAttributesW(readonlySource.c_str()));
-                VERIFY_ARE_EQUAL(
-                    size_t{2},
-                    static_cast<size_t>(std::distance(std::filesystem::directory_iterator{destination}, std::filesystem::directory_iterator{})));
-                std::ifstream collision{readonlyTarget, std::ios::binary};
-                std::string contents;
-                collision >> contents;
-                VERIFY_ARE_EQUAL(std::string{"existing"}, contents);
-            }
             VERIFY_IS_TRUE(std::filesystem::remove(destinationDisk));
+
+            auto destinationFolder = destination.wstring();
+            PACL folderDacl{};
+            wil::unique_hlocal folderDescriptor;
+            THROW_IF_WIN32_ERROR(GetNamedSecurityInfoW(
+                destinationFolder.data(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &folderDacl, nullptr, &folderDescriptor));
+            EXPLICIT_ACCESS denySubdirectory{};
+            denySubdirectory.grfAccessMode = DENY_ACCESS;
+            denySubdirectory.grfAccessPermissions = FILE_ADD_SUBDIRECTORY;
+            BuildTrusteeWithSid(&denySubdirectory.Trustee, tokenUser->User.Sid);
+            wsl::windows::common::security::unique_acl folderAcl;
+            THROW_IF_WIN32_ERROR(SetEntriesInAcl(1, &denySubdirectory, folderDacl, &folderAcl));
+            THROW_IF_WIN32_ERROR(SetNamedSecurityInfoW(
+                destinationFolder.data(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                nullptr,
+                nullptr,
+                folderAcl.get(),
+                nullptr));
+
+            // Denial when restoring an alternate stream must leave the original disk in place.
+            auto writableAcl = std::move(acl);
+            access[0].grfAccessPermissions = FILE_WRITE_DATA;
+            wsl::windows::common::security::unique_acl readOnlyDataAcl;
+            THROW_IF_WIN32_ERROR(SetEntriesInAcl(ARRAYSIZE(access), access, nullptr, &readOnlyDataAcl));
+            acl = std::move(readOnlyDataAcl);
+            THROW_IF_WIN32_ERROR(SetNamedSecurityInfoW(
+                sourcePath.data(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr, nullptr, acl.get(), nullptr));
+            VERIFY_ARE_NOT_EQUAL(0L, LxsstuLaunchWsl(std::format(L"--manage {} --move \"{}\"", copyName, destination.wstring())));
+            VERIFY_IS_FALSE(std::filesystem::exists(destinationDisk));
+            verifyPermissions(sourceDisk);
+            THROW_IF_WIN32_ERROR(SetNamedSecurityInfoW(
+                sourcePath.data(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                nullptr,
+                nullptr,
+                writableAcl.get(),
+                nullptr));
+            acl = std::move(writableAcl);
 
             wsl::windows::common::SubProcess process(
                 nullptr,
@@ -3665,56 +3651,15 @@ EOF
                 VERIFY_ARE_EQUAL(std::string{"move-metadata"}, contents);
             }
 
-            // Exercise the same cross-volume path used by registry-update rollback.
-            const auto processToken = wil::open_current_access_token(TOKEN_QUERY | TOKEN_DUPLICATE);
-            wil::unique_handle rollbackToken;
-            THROW_IF_WIN32_BOOL_FALSE(DuplicateTokenEx(
-                processToken.get(), TOKEN_ALL_ACCESS, nullptr, SecurityImpersonation, TokenImpersonation, &rollbackToken));
-            const auto moveToken = GetNonElevatedToken(TokenImpersonation);
-            auto impersonate = wil::impersonate_token(moveToken.get());
             {
-                const auto attributes = GetFileAttributesW(destinationDisk.c_str());
-                VERIFY_ARE_NOT_EQUAL(INVALID_FILE_ATTRIBUTES, attributes);
-                auto restore = wil::scope_exit_log(WI_DIAGNOSTICS_INFO, [&]() {
-                    LOG_IF_WIN32_BOOL_FALSE(SetFileAttributesW(destinationDisk.c_str(), attributes));
-                });
-                VERIFY_WIN32_BOOL_SUCCEEDED(SetFileAttributesW(destinationDisk.c_str(), attributes | FILE_ATTRIBUTE_READONLY));
-                const auto result = wil::ResultFromException([&]() {
-                    wsl::core::filesystem::MoveVhd(destinationDisk.c_str(), sourceDisk.c_str(), MOVEFILE_WRITE_THROUGH);
-                });
-                VERIFY_SUCCEEDED(result);
-                VERIFY_IS_TRUE(std::filesystem::exists(destinationDisk));
-                VERIFY_IS_TRUE(std::filesystem::exists(sourceDisk));
-                VERIFY_ARE_EQUAL(attributes | FILE_ATTRIBUTE_READONLY, GetFileAttributesW(destinationDisk.c_str()));
-                verifyPermissions(destinationDisk);
-                verifyPermissions(sourceDisk);
-                VERIFY_WIN32_BOOL_SUCCEEDED(SetFileAttributesW(sourceDisk.c_str(), attributes));
-                VERIFY_IS_TRUE(std::filesystem::remove(sourceDisk));
-                for (const auto& entry : std::filesystem::directory_iterator{exportPath})
-                {
-                    VERIFY_IS_FALSE(entry.path().filename().wstring().starts_with(L".wsl-move-"));
-                }
+                wil::unique_hfile input{CreateFileW(
+                    destinationDisk.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr)};
+                THROW_LAST_ERROR_IF(!input);
+                auto copy = wsl::core::filesystem::CopyVhdWithSourceDacl(input.get(), sourceDisk.c_str(), tokenUser->User.Sid);
+                wsl::core::filesystem::DeleteVhdCopy(copy.get());
             }
-
-            // Denying writes to the original disk must not prevent a read-and-delete move.
-            access[0].grfAccessPermissions = FILE_WRITE_DATA;
-            wsl::windows::common::security::unique_acl readOnlyDataAcl;
-            THROW_IF_WIN32_ERROR(SetEntriesInAcl(2, access, nullptr, &readOnlyDataAcl));
-            acl = std::move(readOnlyDataAcl);
-            auto destinationPath = destinationDisk.wstring();
-            THROW_IF_WIN32_ERROR(SetNamedSecurityInfoW(
-                destinationPath.data(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr, nullptr, acl.get(), nullptr));
-            wsl::core::filesystem::MoveVhd(destinationDisk.c_str(), sourceDisk.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
-            verifyPermissions(sourceDisk);
-
-            // Rollback selects the original owner through the token, without changing caller data access.
-            auto [administratorsSid, administratorsSidBuffer] =
-                wsl::windows::common::security::CreateSid(SECURITY_NT_AUTHORITY, SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS);
-            TOKEN_OWNER originalOwner{administratorsSid};
-            THROW_IF_WIN32_BOOL_FALSE(SetTokenInformation(rollbackToken.get(), TokenOwner, &originalOwner, sizeof(originalOwner)));
-            auto rollbackImpersonate = wil::impersonate_token(rollbackToken.get());
-            wsl::core::filesystem::MoveVhd(sourceDisk.c_str(), destinationDisk.c_str(), MOVEFILE_WRITE_THROUGH);
-            verifyPermissions(destinationDisk, administratorsSid);
+            VERIFY_IS_FALSE(std::filesystem::exists(sourceDisk));
+            verifyPermissions(destinationDisk);
         }
     }
 

@@ -71,126 +71,83 @@ wil::unique_hfile wsl::core::filesystem::CreateVhdFile(_In_ LPCWSTR target, _In_
     return file;
 }
 
-void wsl::core::filesystem::MoveVhd(_In_ LPCWSTR source, _In_ LPCWSTR target, _In_ DWORD flags)
+wil::unique_hfile wsl::core::filesystem::CopyVhdWithSourceDacl(_In_ HANDLE source, _In_ LPCWSTR target, _In_ PSID userSid)
 {
-    THROW_HR_IF(E_INVALIDARG, WI_IsFlagSet(flags, MOVEFILE_COPY_ALLOWED));
-    if (MoveFileExW(source, target, flags))
-    {
-        return;
-    }
-
-    const auto error = GetLastError();
-    THROW_WIN32_IF(error, error != ERROR_NOT_SAME_DEVICE);
-
+    FILE_BASIC_INFO basic{};
+    THROW_IF_WIN32_BOOL_FALSE(GetFileInformationByHandleEx(source, FileBasicInfo, &basic, sizeof(basic)));
+    THROW_WIN32_IF(ERROR_NOT_SUPPORTED, WI_IsAnyFlagSet(basic.FileAttributes, FILE_ATTRIBUTE_ENCRYPTED | FILE_ATTRIBUTE_REPARSE_POINT));
     PACL sourceDacl{};
     wil::unique_hlocal sourceDescriptor;
-    THROW_IF_WIN32_ERROR(GetNamedSecurityInfoW(
-        source, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &sourceDacl, nullptr, &sourceDescriptor));
-    // The copy engine must be able to reopen the staging file even when the source denies writes.
-    // Leave ownership to the token so rollback can select the original owner.
-    const auto tokenUser = wil::get_token_information<TOKEN_USER>(GetCurrentThreadEffectiveToken());
-    auto [descriptor, acl] = CreateVhdSecurityDescriptor(tokenUser->User.Sid);
-    THROW_IF_WIN32_BOOL_FALSE(SetSecurityDescriptorOwner(&descriptor, nullptr, false));
+    THROW_IF_WIN32_ERROR(GetSecurityInfo(source, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &sourceDacl, nullptr, &sourceDescriptor));
+    auto descriptor = windows::common::security::CreateSecurityDescriptor(userSid);
+    THROW_IF_WIN32_BOOL_FALSE(SetSecurityDescriptorDacl(&descriptor, true, sourceDacl, false));
+    // Keep the source's access rules without adding permissions inherited from the new parent.
+    THROW_IF_WIN32_BOOL_FALSE(SetSecurityDescriptorControl(&descriptor, SE_DACL_PROTECTED, SE_DACL_PROTECTED));
     SECURITY_ATTRIBUTES attributes{sizeof(SECURITY_ATTRIBUTES), &descriptor, false};
+    wil::unique_hfile destination{
+        ::CreateFileW(target, GENERIC_READ | GENERIC_WRITE | DELETE, 0, &attributes, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr)};
+    THROW_LAST_ERROR_IF(!destination);
+    auto cleanup = wil::scope_exit_log(WI_DIAGNOSTICS_INFO, [&]() { DeleteVhdCopy(destination.get()); });
+    DWORD volumeFlags{};
+    THROW_IF_WIN32_BOOL_FALSE(GetVolumeInformationByHandleW(destination.get(), nullptr, 0, nullptr, nullptr, &volumeFlags, nullptr, 0));
+    THROW_WIN32_IF(ERROR_NOT_SUPPORTED, WI_IsFlagClear(volumeFlags, FILE_PERSISTENT_ACLS));
+    FILE_BASIC_INFO destinationBasic{};
+    THROW_IF_WIN32_BOOL_FALSE(GetFileInformationByHandleEx(destination.get(), FileBasicInfo, &destinationBasic, sizeof(destinationBasic)));
+    THROW_WIN32_IF(ERROR_NOT_SUPPORTED, WI_IsFlagSet(destinationBasic.FileAttributes, FILE_ATTRIBUTE_ENCRYPTED));
 
-    GUID id{};
-    THROW_IF_FAILED(CoCreateGuid(&id));
-    const auto targetPath = std::filesystem::absolute(target);
-    const auto directoryName = L".wsl-move-" + wsl::shared::string::GuidToString<wchar_t>(id);
-    const auto temporaryPath = targetPath.parent_path() / directoryName / L"disk.vhdx";
-    // Create and lock the private staging directory atomically before the copy engine reopens its file.
-    wil::unique_hfile parent{::CreateFileW(
-        targetPath.parent_path().c_str(), FILE_ADD_SUBDIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr)};
-    THROW_LAST_ERROR_IF(!parent);
-    UNICODE_STRING name{};
-    RtlInitUnicodeString(&name, directoryName.c_str());
-    OBJECT_ATTRIBUTES objectAttributes{};
-    InitializeObjectAttributes(&objectAttributes, &name, OBJ_CASE_INSENSITIVE, parent.get(), &descriptor);
-    IO_STATUS_BLOCK status{};
-    wil::unique_hfile directory;
-    THROW_IF_NTSTATUS_FAILED(NtCreateFile(
-        &directory,
-        FILE_LIST_DIRECTORY | FILE_ADD_FILE | DELETE | SYNCHRONIZE,
-        &objectAttributes,
-        &status,
-        nullptr,
-        FILE_ATTRIBUTE_NORMAL,
-        FILE_SHARE_READ | FILE_SHARE_WRITE,
-        FILE_CREATE,
-        FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_DELETE_ON_CLOSE,
-        nullptr,
-        0));
-    wil::unique_hfile temporaryFile{::CreateFileW(
-        temporaryPath.c_str(),
-        GENERIC_WRITE | FILE_READ_ATTRIBUTES | WRITE_DAC,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        &attributes,
-        CREATE_NEW,
-        FILE_ATTRIBUTE_NORMAL,
-        nullptr)};
-    THROW_LAST_ERROR_IF(!temporaryFile);
-
-    wil::unique_hfile publishFile;
-    auto cleanup = wil::scope_exit_log(WI_DIAGNOSTICS_INFO, [&]() {
-        const auto file = publishFile ? publishFile.get() : temporaryFile.get();
-        FILE_BASIC_INFO information{};
-        if (LOG_IF_WIN32_BOOL_FALSE(GetFileInformationByHandleEx(file, FileBasicInfo, &information, sizeof(information))) &&
-            WI_IsFlagSet(information.FileAttributes, FILE_ATTRIBUTE_READONLY))
-        {
-            information.FileAttributes &= ~FILE_ATTRIBUTE_READONLY;
-            if (information.FileAttributes == 0)
-            {
-                information.FileAttributes = FILE_ATTRIBUTE_NORMAL;
-            }
-            LOG_IF_WIN32_BOOL_FALSE(SetFileInformationByHandle(file, FileBasicInfo, &information, sizeof(information)));
-        }
-
-        if (publishFile)
-        {
-            FILE_DISPOSITION_INFO disposition{TRUE};
-            LOG_IF_WIN32_BOOL_FALSE(SetFileInformationByHandle(publishFile.get(), FileDispositionInfo, &disposition, sizeof(disposition)));
-            publishFile.reset();
-            temporaryFile.reset();
-        }
-        else
-        {
-            temporaryFile.reset();
-            LOG_IF_WIN32_BOOL_FALSE(DeleteFileW(temporaryPath.c_str()));
-        }
+    void* readContext{};
+    void* writeContext{};
+    auto releaseContexts = wil::scope_exit([&]() {
+        DWORD ignored{};
+        LOG_IF_WIN32_BOOL_FALSE(BackupRead(source, nullptr, 0, &ignored, TRUE, FALSE, &readContext));
+        LOG_IF_WIN32_BOOL_FALSE(BackupWrite(destination.get(), nullptr, 0, &ignored, TRUE, FALSE, &writeContext));
     });
 
-    COPYFILE2_EXTENDED_PARAMETERS parameters{};
-    parameters.dwSize = sizeof(parameters);
-    if (windows::common::helpers::GetWindowsVersion().BuildNumber >= windows::common::helpers::WindowsBuildNumbers::Nickel)
+    DWORD returned{};
+    if (WI_IsFlagSet(basic.FileAttributes, FILE_ATTRIBUTE_COMPRESSED))
     {
-        parameters.dwCopyFlags = COPY_FILE_ENABLE_SPARSE_COPY;
+        USHORT compression = COMPRESSION_FORMAT_DEFAULT;
+        LOG_IF_WIN32_BOOL_FALSE(DeviceIoControl(
+            destination.get(), FSCTL_SET_COMPRESSION, &compression, sizeof(compression), nullptr, 0, &returned, nullptr));
     }
 
-    THROW_IF_FAILED(CopyFile2(source, temporaryPath.c_str(), &parameters));
-    if (WI_IsFlagSet(flags, MOVEFILE_WRITE_THROUGH))
+    std::vector<BYTE> buffer(_1MB);
+    for (;;)
     {
-        THROW_IF_WIN32_BOOL_FALSE(FlushFileBuffers(temporaryFile.get()));
+        DWORD read{};
+        THROW_IF_WIN32_BOOL_FALSE(BackupRead(source, buffer.data(), static_cast<DWORD>(buffer.size()), &read, FALSE, FALSE, &readContext));
+        if (read == 0)
+        {
+            break;
+        }
+
+        DWORD written{};
+        THROW_IF_WIN32_BOOL_FALSE(BackupWrite(destination.get(), buffer.data(), read, &written, FALSE, FALSE, &writeContext));
+        THROW_WIN32_IF(ERROR_WRITE_FAULT, written != read);
     }
 
-    publishFile.reset(ReOpenFile(
-        temporaryFile.get(), READ_CONTROL | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | WRITE_DAC | DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE, 0));
-    THROW_LAST_ERROR_IF(!publishFile);
-    temporaryFile.reset();
-    // Restore the source rules before publishing the file, without inheriting destination-directory grants.
-    THROW_IF_WIN32_ERROR(SetSecurityInfo(
-        publishFile.get(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr, nullptr, sourceDacl, nullptr));
-    const auto nameLength = targetPath.native().size() * sizeof(wchar_t);
-    THROW_HR_IF(E_INVALIDARG, nameLength > MAXDWORD - sizeof(FILE_RENAME_INFO));
-    std::vector<BYTE> renameBuffer(sizeof(FILE_RENAME_INFO) + nameLength);
-    auto* rename = reinterpret_cast<FILE_RENAME_INFO*>(renameBuffer.data());
-    rename->ReplaceIfExists = WI_IsFlagSet(flags, MOVEFILE_REPLACE_EXISTING);
-    rename->FileNameLength = static_cast<DWORD>(nameLength);
-    memcpy(rename->FileName, targetPath.c_str(), nameLength);
-    THROW_IF_WIN32_BOOL_FALSE(
-        SetFileInformationByHandle(publishFile.get(), FileRenameInfo, rename, static_cast<DWORD>(renameBuffer.size())));
-    // Match cross-volume MoveFileEx: retain the completed copy if the source cannot be deleted.
-    LOG_IF_WIN32_BOOL_FALSE(DeleteFileW(source));
+    THROW_IF_WIN32_BOOL_FALSE(BackupRead(source, nullptr, 0, &returned, TRUE, FALSE, &readContext));
+    THROW_IF_WIN32_BOOL_FALSE(BackupWrite(destination.get(), nullptr, 0, &returned, TRUE, FALSE, &writeContext));
+    releaseContexts.release();
+
+    LARGE_INTEGER sourceSize{}, destinationSize{};
+    THROW_IF_WIN32_BOOL_FALSE(GetFileSizeEx(source, &sourceSize));
+    THROW_IF_WIN32_BOOL_FALSE(GetFileSizeEx(destination.get(), &destinationSize));
+    THROW_WIN32_IF(ERROR_WRITE_FAULT, sourceSize.QuadPart != destinationSize.QuadPart);
+    WI_ClearAllFlags(basic.FileAttributes, FILE_ATTRIBUTE_SPARSE_FILE | FILE_ATTRIBUTE_COMPRESSED);
+    THROW_IF_WIN32_BOOL_FALSE(SetFileInformationByHandle(destination.get(), FileBasicInfo, &basic, sizeof(basic)));
+    THROW_IF_WIN32_BOOL_FALSE(FlushFileBuffers(destination.get()));
     cleanup.release();
+    return destination;
+}
+
+void wsl::core::filesystem::DeleteVhdCopy(_In_ HANDLE file)
+{
+    FILE_BASIC_INFO basic{};
+    basic.FileAttributes = FILE_ATTRIBUTE_NORMAL;
+    LOG_IF_WIN32_BOOL_FALSE(SetFileInformationByHandle(file, FileBasicInfo, &basic, sizeof(basic)));
+    FILE_DISPOSITION_INFO disposition{TRUE};
+    THROW_IF_WIN32_BOOL_FALSE(SetFileInformationByHandle(file, FileDispositionInfo, &disposition, sizeof(disposition)));
 }
 
 void wsl::core::filesystem::CreateVhd(_In_ LPCWSTR target, _In_ ULONGLONG maximumSize, _In_ PSID userSid, _In_ BOOL sparse, _In_ BOOL fixed)
