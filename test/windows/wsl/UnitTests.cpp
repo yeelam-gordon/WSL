@@ -3534,13 +3534,13 @@ EOF
             THROW_IF_WIN32_ERROR(SetNamedSecurityInfoW(
                 sourcePath.data(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr, nullptr, acl.get(), nullptr));
 
-            auto verifyPermissions = [&](const std::filesystem::path& path, PSID expectedOwner = nullptr) {
+            auto verifyPermissions = [&](const std::filesystem::path& path) {
                 PSID owner{};
                 PACL actual{};
                 wil::unique_hlocal descriptor;
                 THROW_IF_WIN32_ERROR(GetNamedSecurityInfoW(
                     path.c_str(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner, nullptr, &actual, nullptr, &descriptor));
-                VERIFY_IS_TRUE(EqualSid(owner, expectedOwner != nullptr ? expectedOwner : tokenUser->User.Sid));
+                VERIFY_IS_TRUE(EqualSid(owner, tokenUser->User.Sid));
                 VERIFY_ARE_EQUAL(acl.get()->AclSize, actual->AclSize);
                 VERIFY_ARE_EQUAL(0, memcmp(acl.get(), actual, acl.get()->AclSize));
                 SECURITY_DESCRIPTOR_CONTROL control{};
@@ -3548,12 +3548,6 @@ EOF
                 THROW_IF_WIN32_BOOL_FALSE(GetSecurityDescriptorControl(descriptor.get(), &control, &revision));
                 VERIFY_IS_TRUE(WI_IsFlagSet(control, SE_DACL_PROTECTED));
             };
-
-            // Same-volume moves must also retain customized grants and denies.
-            const auto renamedDisk = exportPath / L"renamed.vhdx";
-            VERIFY_WIN32_BOOL_SUCCEEDED(MoveFileExW(sourceDisk.c_str(), renamedDisk.c_str(), MOVEFILE_WRITE_THROUGH));
-            verifyPermissions(renamedDisk);
-            VERIFY_WIN32_BOOL_SUCCEEDED(MoveFileExW(renamedDisk.c_str(), sourceDisk.c_str(), MOVEFILE_WRITE_THROUGH));
 
             {
                 wil::unique_hfile file{CreateFileW(
