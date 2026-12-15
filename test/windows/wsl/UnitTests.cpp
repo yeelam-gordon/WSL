@@ -8295,6 +8295,14 @@ Distribution successfully installed. It can be launched via 'wsl.exe -d ubuntu-d
             LxsstuLaunchWslAndCaptureOutput(std::format(L"--import {} {} {} --vhd", newDistroName, newDistroName, vhdPath));
         VERIFY_ARE_EQUAL(out, L"The operation completed successfully. \r\n");
         VERIFY_ARE_EQUAL(err, L"");
+        const auto importedDisk = std::filesystem::path{newDistroName} / vhdPath;
+        wil::unique_hlocal descriptor;
+        THROW_IF_WIN32_ERROR(GetNamedSecurityInfoW(
+            importedDisk.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, nullptr, nullptr, &descriptor));
+        SECURITY_DESCRIPTOR_CONTROL control{};
+        DWORD revision{};
+        THROW_IF_WIN32_BOOL_FALSE(GetSecurityDescriptorControl(descriptor.get(), &control, &revision));
+        VERIFY_IS_TRUE(WI_IsFlagSet(control, SE_DACL_PROTECTED));
 
         // Export the newly imported distribution to another .vhd file.
         std::tie(out, err) = LxsstuLaunchWslAndCaptureOutput(std::format(L"--export {} {} --format vhd", newDistroName, exportedVhdPath));
