@@ -1630,13 +1630,7 @@ HRESULT LxssUserSessionImpl::RegisterDistribution(
             if (WI_IsFlagSet(Flags, LXSS_IMPORT_DISTRO_FLAGS_VHD))
             {
                 auto runAsUser = wil::impersonate_token(userToken.get());
-                auto vhdFile = wsl::core::filesystem::CreateFile(
-                    configuration.VhdFilePath.c_str(),
-                    GENERIC_WRITE,
-                    (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE),
-                    CREATE_NEW,
-                    FILE_ATTRIBUTE_NORMAL,
-                    GetUserSid());
+                auto vhdFile = wsl::core::filesystem::CreateVhdFile(configuration.VhdFilePath.c_str(), GetUserSid());
 
                 deleteFlags = LXSS_DELETE_DISTRO_FLAGS_VHD;
                 wsl::windows::common::relay::InterruptableRelay(FileHandle, vhdFile.get(), clientProcess.get(), LXSS_RELAY_BUFFER_SIZE);

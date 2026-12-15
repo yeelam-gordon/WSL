@@ -17,12 +17,44 @@ Abstract:
 #include "WslSecurity.h"
 #include "helpers.hpp"
 
-wil::unique_hfile wsl::core::filesystem::CreateFile(
-    _In_ LPCWSTR fileName, _In_ DWORD desiredAccess, _In_ DWORD shareMode, _In_ DWORD creationDisposition, _In_ DWORD flagsAndAttributes, _In_ PSID userSid)
+namespace {
+
+std::pair<SECURITY_DESCRIPTOR, wsl::windows::common::security::unique_acl> CreateVhdSecurityDescriptor(_In_ PSID userSid)
 {
-    auto sd = windows::common::security::CreateSecurityDescriptor(userSid);
+    auto sd = wsl::windows::common::security::CreateSecurityDescriptor(userSid);
+
+    // Administrator access preserves compatibility with older WSL versions that open VHDs as SYSTEM,
+    // whose token includes the Administrators group.
+    auto [administratorsSid, administratorsSidBuffer] =
+        wsl::windows::common::security::CreateSid(SECURITY_NT_AUTHORITY, SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS);
+
+    EXPLICIT_ACCESS access[2]{};
+    access[0].grfAccessMode = SET_ACCESS;
+    access[0].grfAccessPermissions = FILE_ALL_ACCESS;
+    access[0].grfInheritance = NO_INHERITANCE;
+    BuildTrusteeWithSid(&access[0].Trustee, userSid);
+
+    access[1].grfAccessMode = SET_ACCESS;
+    access[1].grfAccessPermissions = FILE_ALL_ACCESS;
+    access[1].grfInheritance = NO_INHERITANCE;
+    BuildTrusteeWithSid(&access[1].Trustee, administratorsSid);
+
+    wsl::windows::common::security::unique_acl acl;
+    THROW_IF_WIN32_ERROR(SetEntriesInAcl(ARRAYSIZE(access), access, nullptr, &acl));
+    THROW_IF_WIN32_BOOL_FALSE(SetSecurityDescriptorDacl(&sd, true, acl.get(), false));
+    THROW_IF_WIN32_BOOL_FALSE(SetSecurityDescriptorControl(&sd, SE_DACL_PROTECTED, SE_DACL_PROTECTED));
+
+    return {sd, std::move(acl)};
+}
+
+} // namespace
+
+wil::unique_hfile wsl::core::filesystem::CreateVhdFile(_In_ LPCWSTR target, _In_ PSID userSid)
+{
+    auto [sd, acl] = CreateVhdSecurityDescriptor(userSid);
     SECURITY_ATTRIBUTES sa{sizeof(SECURITY_ATTRIBUTES), &sd, false};
-    wil::unique_hfile file{CreateFileW(fileName, desiredAccess, shareMode, &sa, creationDisposition, flagsAndAttributes, nullptr)};
+    wil::unique_hfile file{::CreateFileW(
+        target, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &sa, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr)};
     THROW_LAST_ERROR_IF(!file);
 
     return file;
@@ -64,31 +96,7 @@ void wsl::core::filesystem::CreateVhd(_In_ LPCWSTR target, _In_ ULONGLONG maximu
     //
     // N.B. This ensures that HcsGrantVmAccess is able to add the required ACL
     //      to the VHD because the operation is done while impersonating the user.
-    auto sd = windows::common::security::CreateSecurityDescriptor(userSid);
-
-    // Explicitly grant access to the user and BUILTIN\Administrators.
-    // Administrator access preserves compatibility with older WSL versions that open VHDs as SYSTEM,
-    // whose token includes the Administrators group.
-    auto [administratorsSid, administratorsSidBuffer] =
-        windows::common::security::CreateSid(SECURITY_NT_AUTHORITY, SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS);
-
-    EXPLICIT_ACCESS access[2]{};
-    access[0].grfAccessMode = SET_ACCESS;
-    access[0].grfAccessPermissions = FILE_ALL_ACCESS;
-    access[0].grfInheritance = NO_INHERITANCE;
-    BuildTrusteeWithSid(&access[0].Trustee, userSid);
-
-    access[1].grfAccessMode = SET_ACCESS;
-    access[1].grfAccessPermissions = FILE_ALL_ACCESS;
-    access[1].grfInheritance = NO_INHERITANCE;
-    BuildTrusteeWithSid(&access[1].Trustee, administratorsSid);
-
-    windows::common::security::unique_acl acl;
-    THROW_IF_WIN32_ERROR(SetEntriesInAcl(ARRAYSIZE(access), access, nullptr, &acl));
-    THROW_IF_WIN32_BOOL_FALSE(SetSecurityDescriptorDacl(&sd, true, acl.get(), false));
-
-    // Do not inherit permissions that could grant other users access to the VHD.
-    THROW_IF_WIN32_BOOL_FALSE(SetSecurityDescriptorControl(&sd, SE_DACL_PROTECTED, SE_DACL_PROTECTED));
+    auto [sd, acl] = CreateVhdSecurityDescriptor(userSid);
 
     wil::unique_hfile vhd{};
     auto result = HRESULT_FROM_WIN32(
